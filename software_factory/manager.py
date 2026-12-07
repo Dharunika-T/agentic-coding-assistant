@@ -1,21 +1,21 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from software_factory.agents import (
     coding,
-    database,
     debugging,
     documentation,
-    requirements,
+    project_analysis,
     testing,
-    ui_designer,
 )
+from software_factory.memory_store import ProjectMemoryStore
 from software_factory.models import Artifact, WorkflowResult
 from software_factory.store import save_workflow
 from software_factory.tools.filesystem import create_file
+from software_factory.tools.project_context import summarize_project
 
 MAX_DEBUG_FIXES = 2
 DEFAULT_STORE_PATH = Path(__file__).resolve().parents[1] / "data" / "workflows.db"
@@ -67,6 +67,7 @@ def run_workflow(
     approval_callback: ApprovalCallback | None = None,
     progress_callback: ProgressCallback | None = None,
     store_path: Path | None = None,
+    use_llm_documentation: bool = False,
 ) -> WorkflowResult:
     if not task.strip():
         raise ValueError("A non-empty project request is required.")
@@ -75,36 +76,29 @@ def run_workflow(
         raise ValueError(f"Workspace folder does not exist: {workspace}")
 
     artifacts: list[Artifact] = []
-    _announce(progress_callback, "1/4: Requirement, UI, and Database agents (parallel)")
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        requirement_future = pool.submit(requirements.run, task)
-        ui_future = pool.submit(ui_designer.run, task)
-        database_future = pool.submit(database.run, task)
-        requirement_output = requirement_future.result()
-        ui_output = ui_future.result()
-        database_output = database_future.result()
+    _announce(progress_callback, "1/4: Project Analysis Agent")
+    analysis = project_analysis.run(task, summarize_project(workspace))
     artifacts.extend(
         [
-            Artifact("Requirements", requirement_output),
-            Artifact("UI design", ui_output),
-            Artifact("Database design", database_output),
+            Artifact("Requirements", analysis["requirements"]),
+            Artifact("UI design", analysis["ui_design"]),
+            Artifact("Database design", analysis["database_design"]),
         ]
     )
 
     _announce(progress_callback, "2/4: Coding Agent")
-    coding_result = coding.run(task, artifacts, workspace)
+    coding_result = coding.run(
+        task,
+        artifacts,
+        workspace,
+        approval_callback=approval_callback,
+    )
     artifacts.append(Artifact("Coding", coding_result.report))
     for result in coding_result.tool_results:
         artifacts.append(Artifact("Coding tool", result))
 
-    _announce(progress_callback, "3/4: Testing and Documentation agents (parallel)")
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        test_future = pool.submit(testing.run, workspace, approval_callback)
-        documentation_future = pool.submit(
-            documentation.run, task, list(artifacts), workspace
-        )
-        test_result = test_future.result()
-        documentation_draft = documentation_future.result()
+    _announce(progress_callback, "3/4: Testing Agent")
+    test_result = testing.run(workspace, approval_callback)
     artifacts.append(Artifact("Testing", test_result.output))
 
     for retry in range(1, MAX_DEBUG_FIXES + 1):
@@ -120,6 +114,7 @@ def run_workflow(
             task,
             [*artifacts, Artifact("Test failure evidence", test_result.output)],
             workspace,
+            approval_callback=approval_callback,
         )
         artifacts.append(Artifact(f"Coding correction {retry}", coding_result.report))
         for result in coding_result.tool_results:
@@ -129,12 +124,17 @@ def run_workflow(
         artifacts.append(Artifact(f"Retest {retry}", test_result.output))
         if test_result.exit_code is None:
             break
-        documentation_draft = documentation.run(task, list(artifacts), workspace)
 
     tests_passed = (
         test_result.exit_code == 0 if test_result.exit_code is not None else None
     )
-    _announce(progress_callback, "4/4: Save documentation and assemble final project")
+    _announce(progress_callback, "4/4: Generate documentation and assemble project")
+    if use_llm_documentation:
+        documentation_draft = documentation.run(task, list(artifacts), workspace)
+    else:
+        documentation_draft = documentation.run_local(
+            task, list(artifacts), workspace, tests_passed
+        )
     documentation_status = ""
     try:
         documentation_status = create_file(
@@ -154,6 +154,15 @@ def run_workflow(
         artifacts=artifacts,
         tests_passed=tests_passed,
     )
+    try:
+        memory_store = ProjectMemoryStore(workspace)
+        memory_store.add_conversation_summary(
+            f"Request: {task[:600]}. "
+            f"Result: tests {'passed' if tests_passed else 'did not pass'}."
+        )
+    except (OSError, sqlite3.Error, ValueError, RuntimeError):
+        # Memory is optional and must not make a completed workflow fail.
+        pass
     final_summary = _final_summary(artifacts, tests_passed, documentation_status)
 
     return WorkflowResult(

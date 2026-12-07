@@ -26,6 +26,11 @@ def main() -> None:
         default=Path.cwd(),
         help="Project folder agents may inspect or edit (default: current folder).",
     )
+    parser.add_argument(
+        "--llm-documentation",
+        action="store_true",
+        help="Use an LLM to write documentation instead of the local template.",
+    )
     parser.add_argument("task", nargs="*", help="The feature or project request.")
     args = parser.parse_args()
 
@@ -45,6 +50,7 @@ def main() -> None:
             workspace_root=workspace,
             approval_callback=approve_execution,
             progress_callback=lambda stage: print(f"\n[{stage}]"),
+            use_llm_documentation=args.llm_documentation,
         )
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"Software factory stopped: {error}\n")
